@@ -1,0 +1,11 @@
+build/
+cmake-cache/
+.lock-ns3_*
+testpy-output/
+doc/html/
+doc/latex/
+*.pyc
+__pycache__/
+.DS_Store
+.vscode/
+build_log.txt
