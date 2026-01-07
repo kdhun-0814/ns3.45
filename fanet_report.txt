@@ -1,0 +1,20 @@
+
+=== FANET Simulation Statistics ===
+
+[Statistics by Data Type (0:Scalar, 1:Voice, 2:Image)]
+Type      Tx        Rx        PDR(%)    AvgDelay(s)    
+0         84        68        80.95     0.0143         
+1         204       168       82.35     0.0132         
+2         54        44        81.48     0.0268         
+
+[Statistics by Priority (1-8)]
+Priority  Tx        Rx        PDR(%)    AvgDelay(s)    
+1         65        51        78.46     0.0242         
+2         51        43        84.31     0.0128         
+3         31        27        87.10     0.0103         
+4         32        29        90.62     0.0267         
+5         30        24        80.00     0.0103         
+6         35        28        80.00     0.0097         
+7         30        22        73.33     0.0132         
+8         68        56        82.35     0.0130         
+===================================
