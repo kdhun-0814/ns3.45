@@ -194,8 +194,7 @@ FanetApplication::ScheduleNextTx(void)
         }
 
         // 2. Schedule the next probability check tick in exactly 10ms
-        m_sendEvent =
-            Simulator::Schedule(MilliSeconds(10), &FanetApplication::ScheduleNextTx, this);
+        m_sendEvent = Simulator::Schedule(MilliSeconds(3), &FanetApplication::ScheduleNextTx, this);
     }
 }
 
@@ -287,9 +286,9 @@ FanetGymEnv::GetObservation(void)
         CreateObject<OpenGymBoxContainer<uint32_t>>(std::vector<uint32_t>{1});
 
     // We must observe the state from the Sender Nodes (6 to 11)
-    uint32_t validNodes = 0;
-    uint32_t sumChannel = 0, sumCongestion = 0, sumRatio = 0, sumS_Aoi = 0;
-
+    // Use average state index instead of MAX to better represent general network pressure
+    double sumStateIndex = 0;
+    uint32_t count = 0;
     if (NodeList::GetNNodes() > 11)
     {
         for (uint32_t i = 6; i <= 11; ++i)
@@ -298,38 +297,19 @@ FanetGymEnv::GetObservation(void)
             Ptr<TrafficControlLayer> tc = node->GetObject<TrafficControlLayer>();
             if (tc)
             {
-                Ptr<QueueDisc> qd = tc->GetRootQueueDiscOnDevice(0);
-                if (qd)
+                Ptr<QueueDisc> qd = tc->GetRootQueueDiscOnDevice(node->GetDevice(0));
+                Ptr<SarsaDdrQueue> sqd = DynamicCast<SarsaDdrQueue>(qd);
+                if (sqd)
                 {
-                    Ptr<SarsaDdrQueue> sqd = DynamicCast<SarsaDdrQueue>(qd);
-                    if (sqd)
-                    {
-                        SarsaDdrQueue::State s =
-                            sqd->GetCurrentState(1); // Use Q1 as representative or average
-                        sumChannel += s.channelStatus;
-                        sumCongestion += s.congestion;
-                        sumRatio += s.queueRatio;
-                        sumS_Aoi += s.sAoiLevel;
-                        validNodes++;
-                    }
+                    sumStateIndex += sqd->GetRoundMaxStateIndex(1);
+                    count++;
                 }
             }
         }
     }
 
-    uint16_t stateIndex = 0;
-    if (validNodes > 0)
-    {
-        // Reconstruct an average "Global State"
-        int avgChannel = sumChannel / validNodes;
-        int avgCongestion = sumCongestion / validNodes;
-        int avgRatio = sumRatio / validNodes;
-        int avgSAoi = sumS_Aoi / validNodes;
-
-        stateIndex = avgChannel * (4 * 3 * 3) + avgCongestion * (3 * 3) + avgRatio * 3 + avgSAoi;
-    }
-
-    box->AddValue(stateIndex);
+    uint32_t finalStateIndex = (count > 0) ? (uint32_t)(sumStateIndex / count) : 0;
+    box->AddValue(finalStateIndex);
     return box;
 }
 
@@ -348,7 +328,7 @@ FanetGymEnv::GetReward(void)
             Ptr<TrafficControlLayer> tc = node->GetObject<TrafficControlLayer>();
             if (tc)
             {
-                Ptr<QueueDisc> qd = tc->GetRootQueueDiscOnDevice(0);
+                Ptr<QueueDisc> qd = tc->GetRootQueueDiscOnDevice(node->GetDevice(0));
                 if (qd)
                 {
                     Ptr<SarsaDdrQueue> sqd = DynamicCast<SarsaDdrQueue>(qd);
@@ -410,7 +390,7 @@ FanetGymEnv::ExecuteActions(Ptr<OpenGymDataContainer> action)
             Ptr<TrafficControlLayer> tc = node->GetObject<TrafficControlLayer>();
             if (tc)
             {
-                Ptr<QueueDisc> qd = tc->GetRootQueueDiscOnDevice(0);
+                Ptr<QueueDisc> qd = tc->GetRootQueueDiscOnDevice(node->GetDevice(0));
                 if (qd)
                 {
                     Ptr<SarsaDdrQueue> sqd = DynamicCast<SarsaDdrQueue>(qd);
@@ -419,6 +399,7 @@ FanetGymEnv::ExecuteActions(Ptr<OpenGymDataContainer> action)
                         // Apply the global AI action to all queues on this node
                         sqd->SetAttribute("ActionIndex", UintegerValue(act));
                         sqd->UpdateQuantumAll(targetQuantum);
+                        sqd->ResetRoundMetrics();
                     }
                 }
             }
@@ -427,7 +408,7 @@ FanetGymEnv::ExecuteActions(Ptr<OpenGymDataContainer> action)
 
     m_steps++;
     UpdateTrafficPhase();
-    Simulator::Schedule(Seconds(0.5), &FanetGymEnv::Notify, this);
+    Simulator::Schedule(Seconds(0.1), &FanetGymEnv::Notify, this);
     return true;
 }
 
@@ -458,9 +439,8 @@ FanetGymEnv::UpdateTrafficPhase()
 
     for (auto app : m_apps)
     {
-        // 1. CONSTANT LOAD: The generation probability is always high and static (e.g. 80%)
-        //    to maintain a heavy ~5Mbps load and induce congestion
-        app->SetBurstProbability(0.80);
+        // 1. CONSTANT LOAD: Adjusted to 30% probability for 10ms average interval (3ms tick)
+        app->SetBurstProbability(0.30);
 
         // 2. DYNAMIC COMPOSITION: Shift Priorities based on Phase and Probability
         if (m_currentPhase == 1) // Phase 1: Event/Disaster Phase (50~200s)
@@ -562,7 +542,7 @@ BaselineStep(Ptr<FanetGymEnv> gymEnv)
         lastPrint = now;
     }
 
-    Simulator::Schedule(Seconds(0.5), &BaselineStep, gymEnv);
+    Simulator::Schedule(Seconds(0.1), &BaselineStep, gymEnv);
 }
 
 // --- Main ---
@@ -612,7 +592,7 @@ main(int argc, char* argv[])
     else
     {
         // Baseline Mode: Schedule internal updates without OpenGym
-        Simulator::Schedule(Seconds(0.5), &BaselineStep, gymEnv);
+        Simulator::Schedule(Seconds(0.1), &BaselineStep, gymEnv);
     }
 
     NodeContainer nodes;
@@ -698,7 +678,9 @@ main(int argc, char* argv[])
         Ptr<QueueDisc> qd = qDiscs.Get(i);
         for (int j = 0; j < 5; ++j)
         {
-            qd->AddInternalQueue(CreateObject<DropTailQueue<QueueDiscItem>>());
+            Ptr<DropTailQueue<QueueDiscItem>> iq = CreateObject<DropTailQueue<QueueDiscItem>>();
+            iq->SetAttribute("MaxSize", QueueSizeValue(QueueSize(QueueSizeUnit::PACKETS, 100)));
+            qd->AddInternalQueue(iq);
         }
     }
 

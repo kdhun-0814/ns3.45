@@ -70,7 +70,12 @@ SarsaDdrQueue::SarsaDdrQueue() // Order must match fanet-queue-disc.h
       m_totalSemanticValue(0.0),
       m_roundSentPackets(0),
       m_roundDroppedPackets(0),
-      m_roundSemanticValue(0.0)
+      m_roundSemanticValue(0.0),
+      m_lastTotalWAoI(0.0),
+      m_roundMaxWAoI(0.0),
+      m_roundMaxCongestion(0),
+      m_roundMaxRatio(0),
+      m_roundMaxSAoi(0)
 {
     NS_LOG_FUNCTION(this);
     for (int i = 0; i < 5; ++i)
@@ -211,6 +216,7 @@ SarsaDdrQueue::DoEnqueue(Ptr<QueueDiscItem> item)
         }
         // internal queue drop triggers DropBeforeEnqueue automatically
     }
+    UpdateMaxWAoI();
     return result;
 }
 
@@ -292,6 +298,7 @@ SarsaDdrQueue::DoDequeue(void)
                         m_roundSentPackets++;
                         m_roundSemanticValue += baseWeight;
                     }
+                    UpdateMaxWAoI();
                     return dq;
                 }
             }
@@ -349,12 +356,58 @@ SarsaDdrQueue::GetCurrentState(uint32_t queueIndex) const
     return s;
 }
 
+void
+SarsaDdrQueue::UpdateMaxWAoI()
+{
+    double currentTotalWAoI = 0.0;
+    for (uint32_t i = 1; i <= 4; ++i)
+    {
+        currentTotalWAoI += CalculateWAoI(i) / 1000.0; // Seconds
+    }
+    if (currentTotalWAoI > m_roundMaxWAoI)
+    {
+        m_roundMaxWAoI = currentTotalWAoI;
+    }
+
+    // Capture max states as well
+    int curCongestion = GetGlobalCongestionState();
+    if (curCongestion > m_roundMaxCongestion)
+    {
+        m_roundMaxCongestion = curCongestion;
+    }
+
+    for (uint32_t i = 1; i <= 4; ++i)
+    {
+        int curRatio = GetQueueRatioState(i);
+        if (curRatio > m_roundMaxRatio)
+        {
+            m_roundMaxRatio = curRatio;
+        }
+
+        int curSAoi = GetSAoiState(i);
+        if (curSAoi > m_roundMaxSAoi)
+        {
+            m_roundMaxSAoi = curSAoi;
+        }
+    }
+}
+
+uint16_t
+SarsaDdrQueue::GetRoundMaxStateIndex(uint32_t queueIndex) const
+{
+    // Use the maximum state captured during the round
+    // Now using actual dynamic channel status
+    int channel = GetChannelStatusState();
+    return channel + (m_roundMaxCongestion * 3) + (m_roundMaxRatio * 12) + (m_roundMaxSAoi * 36);
+}
+
 uint16_t
 SarsaDdrQueue::Get4DStateIndex(uint32_t queueIndex) const
 {
     State s = GetCurrentState(queueIndex);
-    // Convert 4D state to 1D index (3 * 4 * 3 * 3 = 108 states)
-    return s.channelStatus * (4 * 3 * 3) + s.congestion * (3 * 3) + s.queueRatio * 3 + s.sAoiLevel;
+    // Convert 4D state to 1D index (Channel:3, Congestion:4, Ratio:3, SAoI:3)
+    // s1 + s2*3 + s3*(3*4) + s4*(3*4*3)
+    return s.channelStatus + (s.congestion * 3) + (s.queueRatio * 12) + (s.sAoiLevel * 36);
 }
 
 } // namespace ns3
@@ -362,8 +415,9 @@ SarsaDdrQueue::Get4DStateIndex(uint32_t queueIndex) const
 int
 SarsaDdrQueue::GetChannelStatusState() const
 {
-    // Hardcoded to 1 (Normal) for now, until PHY integration
-    return 1;
+    // Periodic rotation of channel quality every 5 seconds (0:Good, 1:Normal, 2:Bad)
+    double now = Simulator::Now().GetSeconds();
+    return ((int)(now / 5.0)) % 3;
 }
 
 uint32_t
@@ -381,19 +435,20 @@ int
 SarsaDdrQueue::GetGlobalCongestionState() const
 {
     uint32_t totalBytes = GetNodeTotalBytes();
-    // Assuming max capacity ~ 100 packets * 1024 bytes = 102400
-    double totalUsage = (double)totalBytes / 102400.0;
-    if (totalUsage < 0.33)
+    // Capacity: 5 internal queues * 100 packets * 1024 bytes = 512,000 bytes
+    // Lowered thresholds by 50% for higher sensitivity (0.05, 0.2, 0.4)
+    double totalUsage = (double)totalBytes / 512000.0;
+    if (totalUsage < 0.05)
     {
-        return 0;
+        return 0; // Low
     }
-    if (totalUsage < 0.66)
+    if (totalUsage < 0.2)
     {
-        return 1;
+        return 1; // Moderate
     }
-    if (totalUsage < 1.0)
+    if (totalUsage < 0.4)
     {
-        return 2;
+        return 2; // High
     }
     return 3; // Overflow
 }
@@ -412,11 +467,12 @@ SarsaDdrQueue::GetQueueRatioState(uint32_t queueIndex) const
     }
 
     double ratio = (double)GetInternalQueue(queueIndex)->GetNBytes() / totalBytes;
-    if (ratio < 0.2)
+    // Lowered thresholds by ~50% (0.05, 0.12)
+    if (ratio < 0.05)
     {
         return 0;
     }
-    if (ratio < 0.4)
+    if (ratio < 0.12)
     {
         return 1;
     }
@@ -522,16 +578,17 @@ SarsaDdrQueue::UpdateQuantumAll(uint32_t totalCapacityKw)
 int
 SarsaDdrQueue::GetSAoiState(uint32_t queueIndex) const
 {
-    double wAoi = CalculateWAoI(queueIndex);
-    if (wAoi < 1000.0)
+    double wAoi = CalculateWAoI(queueIndex) / 1000.0; // Seconds
+    // Lowered thresholds by 50% (0.1, 0.4)
+    if (wAoi < 0.1)
     {
-        return 0; // Fresh
+        return 0; // Fresh (< 100ms)
     }
-    if (wAoi < 3000.0)
+    if (wAoi < 0.4)
     {
-        return 1; // Stale
+        return 1; // Stale (< 400ms)
     }
-    return 2; // Critical
+    return 2; // Critical (>= 400ms)
 }
 
 double
@@ -547,18 +604,19 @@ SarsaDdrQueue::CalculateReward()
     // normalized negative WAoI to penalize high AoI directly, or track oldWAoI. For simplicity, we
     // calculate the sum of W-AoI across all queues.
 
-    double currentTotalWAoI = 0.0;
-    for (uint32_t i = 1; i <= 4; ++i)
-    {
-        currentTotalWAoI += CalculateWAoI(i) / 1000.0; // Seconds
-    }
+    // Use the maximum total W-AoI recorded during this round for state observation
+    // This prevents sampling zero values when the queue is temporarily empty.
+    double currentTotalWAoI = m_roundMaxWAoI;
 
-    // We approximate R_fresh as inversly proportional to current WAoI
-    // to match "Keep W-AoI low" without needing state tracking, or implement state tracking if
-    // required The user's prompt suggested: (oldWAoI - currentWAoI) -> For now we assign a high
-    // penalty to currentTotalWAoI To strictly follow the formula without oldWAoI state here, we use
-    // a negative penalty for WAoI
-    double r_fresh = -currentTotalWAoI;
+    // Calculate R_fresh based on improvement: (prev - current)
+    // If current is less than prev, reward is positive.
+    double deltaWAoI = m_lastTotalWAoI - currentTotalWAoI;
+    double r_fresh = 0.0;
+
+    if (deltaWAoI > 0)
+    {
+        r_fresh = deltaWAoI * 200.0; // Stronger positive signal for AoI improvement
+    }
 
     // --- 2. Semantic Value Gain (R_val) ---
     // Sum of Priority weights of packets sent in this round.
@@ -578,7 +636,8 @@ SarsaDdrQueue::CalculateReward()
     for (uint32_t i = 1; i <= 4; ++i)
     {
         double queueWeight = (i == 1) ? 10.0 : (i == 2) ? 5.0 : (i == 3) ? 2.0 : 1.0;
-        p_fail += m_roundDropCountPerQueue[i] * queueWeight * 10.0; // Penalty constant
+        p_fail +=
+            m_roundDropCountPerQueue[i] * queueWeight * 0.1; // Drastically reduced base penalty
 
         // Reset drop count for next round
         m_roundDropCountPerQueue[i] = 0;
@@ -588,14 +647,31 @@ SarsaDdrQueue::CalculateReward()
     double alpha = 2.0;
     double beta = 1.0;
     double gamma = 0.5;
-    double delta = 1.0;
+    double delta = 0.05; // Drastically reduced (1/100) to balance reward signal
 
     nodeReward = (alpha * r_fresh) + (beta * r_val) - (gamma * p_res) - (delta * p_fail);
 
-    // Reset round metrics
+    if (m_useAi)
+    {
+        NS_LOG_UNCOND("[SarsaDdrQueue] NodeReward="
+                      << nodeReward << " | R_fresh=" << r_fresh << " (PrevWAoI=" << m_lastTotalWAoI
+                      << ", CurrWAoI=" << currentTotalWAoI << ")"
+                      << " | R_val=" << r_val << " | P_res=" << p_res << " | P_fail=" << p_fail);
+    }
+
+    return nodeReward;
+}
+
+void
+SarsaDdrQueue::ResetRoundMetrics()
+{
     m_roundSentPackets = 0;
     m_roundDroppedPackets = 0;
     m_roundSemanticValue = 0.0;
-
-    return nodeReward;
+    // Note: m_lastTotalWAoI is NOT reset here as it is used for delta calculation in
+    // CalculateReward
+    m_roundMaxWAoI = 0.0;
+    m_roundMaxCongestion = 0;
+    m_roundMaxRatio = 0;
+    m_roundMaxSAoi = 0;
 }

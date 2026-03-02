@@ -53,10 +53,13 @@ class SarsaDdrQueue : public QueueDisc
     // Reward Calculation
     uint32_t m_roundDropCountPerQueue[5];
     double CalculateReward();
+    void ResetRoundMetrics();
 
     // Helper for Total bytes across all internal queues
     uint32_t GetNodeTotalBytes() const;
     double CalculateWAoI(uint32_t queueIndex) const;
+    void UpdateMaxWAoI();
+    uint16_t GetRoundMaxStateIndex(uint32_t queueIndex) const;
 
   protected:
     virtual bool DoEnqueue(Ptr<QueueDiscItem> item);
@@ -94,6 +97,11 @@ class SarsaDdrQueue : public QueueDisc
     uint32_t m_roundSentPackets;
     uint32_t m_roundDroppedPackets;
     double m_roundSemanticValue;
+    double m_lastTotalWAoI;
+    double m_roundMaxWAoI;
+    int m_roundMaxCongestion;
+    int m_roundMaxRatio;
+    int m_roundMaxSAoi;
 };
 
 } // namespace ns3
